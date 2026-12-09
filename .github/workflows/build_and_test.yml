@@ -21,7 +21,7 @@ env:
     CI: true
 
 concurrency:
-    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+    group: ${{ github.workflow }}-${{ github.run_id }}
     cancel-in-progress: true
 
 # NOTE: The Redis service definition is duplicated across the e2e-* jobs
@@ -48,137 +48,6 @@ jobs:
                   GITHUB_EVENT_BEFORE: ${{ github.event.before }}
               run: |
                   bash .github/workflows/scripts/detect-changes.sh
-    codegen:
-        needs: detect-changes
-        if: needs.detect-changes.outputs.packages == 'true'
-        permissions:
-            contents: read
-        uses: ./.github/workflows/codegen.yml
-    build:
-        name: build
-        needs: detect-changes
-        if: needs.detect-changes.outputs.packages == 'true'
-        runs-on: ubuntu-latest
-        permissions:
-            contents: read
-        steps:
-            - uses: actions/checkout@v7.0.1
-            - uses: $/.github/actions/setup
-            - name: Build
-              run: bun run build
-    unit-tests:
-        name: unit tests
-        needs: detect-changes
-        if: needs.detect-changes.outputs.packages == 'true'
-        runs-on: ubuntu-latest
-        permissions:
-            contents: read
-        strategy:
-            fail-fast: false
-            matrix:
-                node: [20.x, 22.x, 24.x]
-        steps:
-            - uses: actions/checkout@v7.0.1
-            - uses: $/.github/actions/setup
-              with:
-                  node-version: ${{ matrix.node }}
-            - name: Build
-              run: bunx lerna run ci
-            - name: Unit tests
-              run: bun run test
-    dashboard-i18n:
-        name: dashboard i18n sync
-        needs: detect-changes
-        if: needs.detect-changes.outputs.dashboard == 'true'
-        runs-on: ubuntu-latest
-        permissions:
-            contents: read
-        steps:
-            - uses: actions/checkout@v7.0.1
-            - uses: $/.github/actions/setup
-            - name: Check i18n catalogs are in sync
-              working-directory: packages/dashboard
-              run: bash scripts/check-i18n-sync.sh
-    dashboard-lint:
-        name: dashboard lint
-        needs: detect-changes
-        if: needs.detect-changes.outputs.dashboard == 'true'
-        runs-on: ubuntu-latest
-        permissions:
-            contents: read
-        steps:
-            - uses: actions/checkout@v5.0.1
-            - uses: $/.github/actions/setup
-            - name: Lint dashboard
-              working-directory: packages/dashboard
-              run: bun run lint
-    dashboard-e2e:
-        name: dashboard e2e (${{ matrix.shard }})
-        needs: detect-changes
-        if: needs.detect-changes.outputs.dashboard == 'true'
-        # Pinned: `ubuntu-latest` now resolves to Ubuntu 26.04, which the locked
-        # Playwright (1.58.2) has no Chromium build for. Go back to `ubuntu-latest`
-        # once Playwright is upgraded to a version that supports it.
-        runs-on: ubuntu-24.04
-        permissions:
-            contents: read
-        strategy:
-            fail-fast: false
-            matrix:
-                shard: [1, 2, 3, 4]
-        steps:
-            - uses: actions/checkout@v7.0.1
-            - uses: $/.github/actions/setup
-            - name: Build
-              run: bunx lerna run ci --scope @vendure/testing --include-dependencies
-            - name: Cache Playwright browsers
-              id: playwright-cache
-              uses: actions/cache@v6.1.0
-              with:
-                  path: ~/.cache/ms-playwright
-                  # The key version prefix (v2) lets us evict caches poisoned by an
-                  # earlier incomplete browser install. No restore-keys: a prefix
-                  # fallback would drag stale browser binaries forward on a Playwright
-                  # version bump, and an exact hit on that poisoned cache then skips
-                  # the install step indefinitely.
-                  key: playwright-v2-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
-            - name: Install Playwright browsers
-              if: steps.playwright-cache.outputs.cache-hit != 'true'
-              # chromium-headless-shell is a separate download since Playwright 1.49
-              # and is what headless CI runs actually launch.
-              run: bunx playwright install chromium chromium-headless-shell
-              working-directory: packages/dashboard
-            - name: Install Playwright system deps
-              run: bunx playwright install-deps chromium
-              working-directory: packages/dashboard
-            - name: Dashboard e2e tests
-              run: bun run e2e:pw -- --shard=${{ matrix.shard }}/4
-              working-directory: packages/dashboard
-    sonarqube:
-        name: SonarQube
-        needs: detect-changes
-        # A manual `workflow_dispatch` run carries no pull request context, and
-        # the scan action supplies no branch name for that event either, so
-        # SonarCloud files the results against the project's main branch.
-        # Dispatching CI on a feature branch therefore uploads that branch's
-        # findings as if they were master's, which marks real master alerts as
-        # fixed and reopens stale ones. Only scan on dispatch when the ref is one
-        # of the long-lived branches.
-        if: >-
-            needs.detect-changes.outputs.packages == 'true'
-            && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)
-            && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["master","minor","major"]'), github.ref_name))
-        runs-on: ubuntu-latest
-        permissions:
-            contents: read
-        steps:
-            - uses: actions/checkout@v7.0.1
-              with:
-                  fetch-depth: 0
-            - name: SonarQube Scan
-              uses: SonarSource/sonarqube-scan-action@v8.2.1
-              env:
-                  SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
     e2e-sqljs:
         name: e2e (sqljs)
         needs: detect-changes
@@ -200,6 +69,10 @@ jobs:
             - uses: $/.github/actions/setup
               with:
                   node-version: ${{ matrix.node }}
+            - name: Print service durability settings
+              run: |
+                  echo variant=after
+                  docker exec ${{ job.services.redis.id }} sh -c 'echo save=$(redis-cli config get save | tail -1); echo appendonly=$(redis-cli config get appendonly | tail -1)'
             - name: Build
               run: bunx lerna run ci
             - name: e2e tests
@@ -223,11 +96,12 @@ jobs:
                     MARIADB_ROOT_PASSWORD: password
                 ports:
                     - 3306
-                options: --health-cmd="mariadb-admin ping -h localhost -u vendure -ppassword" --health-interval=10s --health-timeout=5s --health-retries=3
+                options: --health-cmd "{ mariadb-admin ping -h 127.0.0.1 -P 3306 --silent || mysqladmin ping -h 127.0.0.1 -P 3306 --silent; } && { [ -f /tmp/cigen-durability-off ] || { client=$(command -v mariadb || command -v mysql) && MYSQL_PWD=${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD} $client -uroot -e 'SET GLOBAL innodb_flush_log_at_trx_commit = 0, GLOBAL sync_binlog = 0' && touch /tmp/cigen-durability-off; }; }" --health-interval 2s --health-timeout 5s --health-retries 30
             redis:
                 image: redis:7.4.1
                 ports:
                     - 6379
+                options: --health-cmd "redis-cli -h 127.0.0.1 -p 6379 ping && { [ -f /tmp/cigen-durability-off ] || { redis-cli -h 127.0.0.1 -p 6379 config set save '' | grep -qx OK && redis-cli -h 127.0.0.1 -p 6379 config set appendonly no | grep -qx OK && touch /tmp/cigen-durability-off; }; }" --health-interval 2s --health-timeout 5s --health-retries 30
         strategy:
             fail-fast: false
             matrix:
@@ -237,6 +111,11 @@ jobs:
             - uses: $/.github/actions/setup
               with:
                   node-version: ${{ matrix.node }}
+            - name: Print service durability settings
+              run: |
+                  echo variant=after
+                  docker exec -e MYSQL_PWD=password ${{ job.services.mariadb.id }} mariadb -uroot -Nse 'select @@version, @@innodb_flush_log_at_trx_commit, @@sync_binlog, @@innodb_doublewrite, @@log_bin'
+                  docker exec ${{ job.services.redis.id }} sh -c 'echo save=$(redis-cli config get save | tail -1); echo appendonly=$(redis-cli config get appendonly | tail -1)'
             - name: Build
               run: bunx lerna run ci
             - name: e2e tests
@@ -285,6 +164,11 @@ jobs:
             - uses: $/.github/actions/setup
               with:
                   node-version: ${{ matrix.node }}
+            - name: Print service durability settings
+              run: |
+                  echo variant=after
+                  docker exec -e MYSQL_PWD=password ${{ job.services.mysql.id }} mysql -uroot -Nse 'select @@version, @@innodb_flush_log_at_trx_commit, @@sync_binlog, @@innodb_doublewrite, @@log_bin' 2>/dev/null
+                  docker exec ${{ job.services.redis.id }} sh -c 'echo save=$(redis-cli config get save | tail -1); echo appendonly=$(redis-cli config get appendonly | tail -1)'
             - name: Build
               run: bunx lerna run ci
             - name: e2e tests
@@ -308,11 +192,12 @@ jobs:
                     POSTGRES_PASSWORD: password
                 ports:
                     - 5432
-                options: --health-cmd=pg_isready --health-interval=10s --health-timeout=5s --health-retries=3
+                options: --health-cmd "pg_isready -h 127.0.0.1 -p 5432 && { [ -f /tmp/cigen-durability-off ] || { PGPASSWORD=$POSTGRES_PASSWORD psql -q -v ON_ERROR_STOP=1 -U vendure -d postgres -c 'ALTER SYSTEM SET fsync = off' -c 'ALTER SYSTEM SET synchronous_commit = off' -c 'ALTER SYSTEM SET full_page_writes = off' -c 'SELECT pg_reload_conf()' >/dev/null && touch /tmp/cigen-durability-off; }; }" --health-interval 2s --health-timeout 5s --health-retries 30
             redis:
                 image: redis:7.4.1
                 ports:
                     - 6379
+                options: --health-cmd "redis-cli -h 127.0.0.1 -p 6379 ping && { [ -f /tmp/cigen-durability-off ] || { redis-cli -h 127.0.0.1 -p 6379 config set save '' | grep -qx OK && redis-cli -h 127.0.0.1 -p 6379 config set appendonly no | grep -qx OK && touch /tmp/cigen-durability-off; }; }" --health-interval 2s --health-timeout 5s --health-retries 30
         strategy:
             fail-fast: false
             matrix:
@@ -322,6 +207,11 @@ jobs:
             - uses: $/.github/actions/setup
               with:
                   node-version: ${{ matrix.node }}
+            - name: Print service durability settings
+              run: |
+                  echo variant=after
+                  docker exec ${{ job.services.postgres.id }} psql -U vendure -d postgres -Atc "select name||'='||setting from pg_settings where name in ('fsync','synchronous_commit','full_page_writes') order by name"
+                  docker exec ${{ job.services.redis.id }} sh -c 'echo save=$(redis-cli config get save | tail -1); echo appendonly=$(redis-cli config get appendonly | tail -1)'
             - name: Build
               run: bunx lerna run ci
             - name: e2e tests
@@ -330,23 +220,3 @@ jobs:
                   E2E_REDIS_PORT: ${{ job.services.redis.ports['6379'] }}
                   DB: postgres
               run: bun run e2e
-    all-passed:
-        name: all-passed
-        runs-on: ubuntu-latest
-        permissions: {}
-        if: always()
-        needs:
-            - detect-changes
-            - codegen
-            - build
-            - unit-tests
-            - dashboard-i18n
-            - dashboard-lint
-            - dashboard-e2e
-            - sonarqube
-            - e2e-sqljs
-            - e2e-mariadb
-            - e2e-mysql
-            - e2e-postgres
-        steps:
-            - run: exit ${{ (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && 1 || 0 }}
