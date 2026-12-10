@@ -1,0 +1,273 @@
+# cigen config for vendure's `Build & Test` workflow (.github/workflows/build_and_test.yml at be5496848). Their `detect-changes` job (a git diff
+# against the event's base, two flags) and the `if:` that read it are gone: each job lists what it reads, and cigen's
+# gate job replaces `all-passed`. Changes from theirs, all for skipping:
+# - The four database e2e jobs each split in two: core's e2e (core, common, testing and e2e-common are all it imports)
+#   and the other packages' e2e (`lerna run e2e --ignore @vendure/core`). The same tests run, on the same databases
+#   and Node versions; only core's are now skipped when nothing they read changed.
+# - The setup composite is written out as its three steps (setup-node, setup-bun, a frozen bun install).
+# - Services use fixed ports in place of `job.services.*.ports`.
+# - Left out: sonarqube (needs SONAR_TOKEN), and MySQL's `command:` (cigen refuses that service key).
+provider: github
+
+input_groups:
+  # Root files every install, build or test reads. bun.lock and every package.json are hashed into every job anyway.
+  root:
+    - '/package.json'
+    - '/bun.lock'
+    - '/bunfig.toml'
+    - '/lerna.json'
+    - '/tsconfig.json'
+    - '/vitest.shared.mts'
+  # Every package, less docs.
+  packages:
+    include: ['packages/**']
+    exclude: ['**/*.md', '**/*.mdx']
+  # What core's e2e imports: core, common, testing and the shared e2e harness.
+  core_e2e:
+    include: ['packages/core/**', 'packages/common/**', 'packages/testing/**', 'e2e-common/**']
+    exclude: ['**/*.md']
+  dashboard:
+    include: ['packages/dashboard/**']
+    exclude: ['**/*.md', '**/*.mdx']
+
+services:
+  redis:
+    image: redis:7.4.1
+    ports: ['6379:6379']
+  mariadb:
+    image: mariadb:11.5
+    environment: { MARIADB_ROOT_PASSWORD: password }
+    options: --health-cmd="mariadb-admin ping -h localhost -u vendure -ppassword" --health-interval=10s --health-timeout=5s --health-retries=3
+    ports: ['3306:3306']
+  mysql:
+    image: vendure/mysql-8-native-auth:latest
+    # Theirs also has `command: --skip-log-bin --performance-schema=OFF`, which cigen's GitHub provider refuses.
+    environment: { MYSQL_ROOT_PASSWORD: password }
+    options: >-
+      --tmpfs /var/lib/mysql:rw,size=4g
+      --health-cmd="mysqladmin ping --silent"
+      --health-interval=10s --health-timeout=20s --health-retries=10
+    ports: ['3306:3306']
+  postgres:
+    image: postgres:16
+    environment: { POSTGRES_USER: vendure, POSTGRES_PASSWORD: password }
+    options: --health-cmd=pg_isready --health-interval=10s --health-timeout=5s --health-retries=3
+    ports: ['5432:5432']
+
+commands:
+  setup:
+    parameters:
+      node: { type: string, default: '22.x' }
+    steps:
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with: { node-version: '<< parameters.node >>' }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: '1.4.4' }
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+templates:
+  vendure:
+    inputs: ['@root']
+  e2e:
+    inputs: ['@root']
+    env: { CI: 'true' }
+
+workflows:
+  ci:
+    skip: planner
+    github:
+      name: Build & Test
+      on:
+        push: { branches: [master, minor, major] }
+        pull_request: { branches: [master, major, minor] }
+      concurrency:
+        group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+        cancel-in-progress: true
+      permissions: { contents: read, actions: read }
+
+    jobs:
+      codegen:
+        extends: vendure
+        # It builds core and common, then generates types from documents across the packages.
+        inputs: ['@packages', 'scripts/codegen/**']
+        steps:
+          - setup
+          - name: Build core and common packages
+            run: bun run build:core-common
+          - name: Generate GraphQL types
+            run: bun run codegen
+
+      build:
+        extends: vendure
+        inputs: ['@packages']
+        steps:
+          - setup
+          - name: Build
+            run: bun run build
+
+      unit_tests:
+        extends: vendure
+        inputs: ['@packages']
+        env: { CI: 'true' }
+        matrix:
+          node: [20.x, 22.x, 24.x]
+        steps:
+          - setup: { node: '${{ matrix.node }}' }
+          - name: Build
+            run: bunx lerna run ci
+          - name: Unit tests
+            run: bun run test
+
+      dashboard_i18n:
+        extends: vendure
+        inputs: ['@dashboard']
+        steps:
+          - setup
+          - name: Check i18n catalogs are in sync
+            working-directory: packages/dashboard
+            run: bash scripts/check-i18n-sync.sh
+
+      dashboard_lint:
+        extends: vendure
+        inputs: ['@dashboard', '/.eslintrc.js', '/.prettierrc', '/.prettierignore']
+        steps:
+          - setup
+          - name: Lint dashboard
+            working-directory: packages/dashboard
+            run: bun run lint
+
+      dashboard_e2e:
+        extends: vendure
+        inputs: ['@dashboard', '@core_e2e']
+        github: { runs-on: ubuntu-24.04 }
+        env: { CI: 'true' }
+        matrix:
+          shard: [1, 2, 3, 4]
+        steps:
+          - setup
+          - name: Build
+            run: bunx lerna run ci --scope @vendure/testing --include-dependencies
+          - name: Install Playwright browsers
+            run: bunx playwright install chromium chromium-headless-shell
+            working-directory: packages/dashboard
+          - name: Install Playwright system deps
+            run: bunx playwright install-deps chromium
+            working-directory: packages/dashboard
+          - name: Dashboard e2e tests
+            run: bun run e2e:pw -- --shard=${{ matrix.shard }}/4
+            working-directory: packages/dashboard
+
+      # Core's e2e, once per database.
+      e2e_core_sqljs:
+        extends: e2e
+        matrix:
+          node: [20.x, 22.x, 24.x]
+        inputs: ['@core_e2e']
+        services: [redis]
+        steps:
+          - setup: { node: '${{ matrix.node }}' }
+          - name: Build
+            run: bunx lerna run ci --scope @vendure/core --scope @vendure/testing --include-dependencies
+          - name: e2e tests
+            env: { E2E_REDIS_PORT: '6379', DB: sqljs }
+            run: bunx lerna run e2e --stream --no-bail --scope @vendure/core
+
+      e2e_core_mariadb:
+        extends: e2e
+        matrix:
+          node: [20.x, 22.x, 24.x]
+        inputs: ['@core_e2e']
+        services: [mariadb, redis]
+        steps:
+          - setup: { node: '${{ matrix.node }}' }
+          - name: Build
+            run: bunx lerna run ci --scope @vendure/core --scope @vendure/testing --include-dependencies
+          - name: e2e tests
+            env: { E2E_MARIADB_PORT: '3306', E2E_REDIS_PORT: '6379', DB: mariadb }
+            run: bunx lerna run e2e --stream --no-bail --scope @vendure/core
+
+      e2e_core_mysql:
+        extends: e2e
+        matrix:
+          node: [20.x, 22.x, 24.x]
+        inputs: ['@core_e2e']
+        services: [mysql, redis]
+        steps:
+          - setup: { node: '${{ matrix.node }}' }
+          - name: Build
+            run: bunx lerna run ci --scope @vendure/core --scope @vendure/testing --include-dependencies
+          - name: e2e tests
+            env: { E2E_MYSQL_PORT: '3306', E2E_REDIS_PORT: '6379', DB: mysql }
+            run: bunx lerna run e2e --stream --no-bail --scope @vendure/core
+
+      e2e_core_postgres:
+        extends: e2e
+        matrix:
+          node: [20.x, 22.x, 24.x]
+        inputs: ['@core_e2e']
+        services: [postgres, redis]
+        steps:
+          - setup: { node: '${{ matrix.node }}' }
+          - name: Build
+            run: bunx lerna run ci --scope @vendure/core --scope @vendure/testing --include-dependencies
+          - name: e2e tests
+            env: { E2E_POSTGRES_PORT: '5432', E2E_REDIS_PORT: '6379', DB: postgres }
+            run: bunx lerna run e2e --stream --no-bail --scope @vendure/core
+
+      # Every other package's e2e, once per database.
+      e2e_packages_sqljs:
+        extends: e2e
+        matrix:
+          node: [20.x, 22.x, 24.x]
+        inputs: ['@packages', 'e2e-common/**']
+        services: [redis]
+        steps:
+          - setup: { node: '${{ matrix.node }}' }
+          - name: Build
+            run: bunx lerna run ci
+          - name: e2e tests
+            env: { E2E_REDIS_PORT: '6379', DB: sqljs }
+            run: bunx lerna run e2e --stream --no-bail --ignore @vendure/core
+
+      e2e_packages_mariadb:
+        extends: e2e
+        matrix:
+          node: [20.x, 22.x, 24.x]
+        inputs: ['@packages', 'e2e-common/**']
+        services: [mariadb, redis]
+        steps:
+          - setup: { node: '${{ matrix.node }}' }
+          - name: Build
+            run: bunx lerna run ci
+          - name: e2e tests
+            env: { E2E_MARIADB_PORT: '3306', E2E_REDIS_PORT: '6379', DB: mariadb }
+            run: bunx lerna run e2e --stream --no-bail --ignore @vendure/core
+
+      e2e_packages_mysql:
+        extends: e2e
+        matrix:
+          node: [20.x, 22.x, 24.x]
+        inputs: ['@packages', 'e2e-common/**']
+        services: [mysql, redis]
+        steps:
+          - setup: { node: '${{ matrix.node }}' }
+          - name: Build
+            run: bunx lerna run ci
+          - name: e2e tests
+            env: { E2E_MYSQL_PORT: '3306', E2E_REDIS_PORT: '6379', DB: mysql }
+            run: bunx lerna run e2e --stream --no-bail --ignore @vendure/core
+
+      e2e_packages_postgres:
+        extends: e2e
+        matrix:
+          node: [20.x, 22.x, 24.x]
+        inputs: ['@packages', 'e2e-common/**']
+        services: [postgres, redis]
+        steps:
+          - setup: { node: '${{ matrix.node }}' }
+          - name: Build
+            run: bunx lerna run ci
+          - name: e2e tests
+            env: { E2E_POSTGRES_PORT: '5432', E2E_REDIS_PORT: '6379', DB: postgres }
+            run: bunx lerna run e2e --stream --no-bail --ignore @vendure/core
