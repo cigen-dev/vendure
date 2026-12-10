@@ -157,11 +157,15 @@ describe('V4UpgradePlugin', () => {
 
     it('has the state table', async () => {
         const table = await tableColumns('v4_upgrade_state');
-        expect(table.columns.map(c => [c.name, c.isNullable, c.isPrimary])).toEqual([
-            ['key', false, true],
-            ['value', true, false],
-            ['updatedAt', false, false],
-        ]);
+        // MySQL returns the columns in no fixed order: compare them by name.
+        const byName = (a: unknown[], b: unknown[]) => String(a[0]).localeCompare(String(b[0]));
+        expect(table.columns.map(c => [c.name, c.isNullable, c.isPrimary]).sort(byName)).toEqual(
+            [
+                ['key', false, true],
+                ['value', true, false],
+                ['updatedAt', false, false],
+            ].sort(byName),
+        );
     });
 
     it('the migration generator proposes nothing', async () => {
