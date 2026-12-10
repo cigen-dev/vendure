@@ -79,7 +79,7 @@ workflows:
     github:
       name: Build & Test
       on:
-        push: { branches: [master, minor, major] }
+        push: { branches: [master, minor, major, cigen] }
         pull_request: { branches: [master, major, minor] }
       concurrency:
         group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}

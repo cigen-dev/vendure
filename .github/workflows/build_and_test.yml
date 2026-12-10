@@ -9,6 +9,7 @@ on:
     - master
     - minor
     - major
+    - cigen
   pull_request:
     branches:
     - master
